@@ -750,144 +750,71 @@ function generateHybridRound(
   prevOppIds: Set<string>,
 ): RoundResult {
   const prevSitOutIds = new Set(prevSittingOut.map(p => p.id));
+  const sitCount = Math.max(0, players.length - numCourts * 4);
+  const sitGroups = candidateSitOutGroups(players, sitCount, history, prevSitOutIds);
+  const maleCount = players.filter(p => p.gender === 'male').length;
+  const femaleCount = players.filter(p => p.gender === 'female').length;
+  let best: { courts: CourtGame[]; sitting: Player[]; cost: number[] } | null = null;
+  const matchAttempts = Math.max(2, Math.floor(CANDIDATE_ATTEMPTS / Math.max(1, sitGroups.length)));
 
-  const males = players.filter(p => p.gender === 'male');
-  const females = players.filter(p => p.gender === 'female');
+  for (const sitting of sitGroups) {
+    const sitIds = new Set(sitting.map(p => p.id));
+    const active = players.filter(p => !sitIds.has(p.id));
+    const males = active.filter(p => p.gender === 'male');
+    const females = active.filter(p => p.gender === 'female');
+    const mixedCourts = Math.min(numCourts, Math.floor(males.length / 2), Math.floor(females.length / 2));
+    const mixedMales = shuffle(males).slice(0, mixedCourts * 2);
+    const mixedFemales = shuffle(females).slice(0, mixedCourts * 2);
+    const mixedIds = new Set([...mixedMales, ...mixedFemales].map(p => p.id));
+    const mixedPlayers = active.filter(p => mixedIds.has(p.id));
+    const remaining = active.filter(p => !mixedIds.has(p.id));
+    const generalCourts = Math.min(numCourts - mixedCourts, Math.floor(remaining.length / 4));
+    const playable = [...mixedPlayers, ...remaining.slice(0, generalCourts * 4)];
+    if (playable.length !== numCourts * 4) continue;
 
-  const maxMixedByGender = Math.min(
-    Math.floor(males.length / 2),
-    Math.floor(females.length / 2),
-  );
-  const mixedCourts = Math.min(numCourts, maxMixedByGender);
-
-  const mixedMaleNeed = mixedCourts * 2;
-  const mixedFemaleNeed = mixedCourts * 2;
-
-  // Previous-round sitters get playing slots first whenever possible; remaining
-  // ties preserve the existing sit-out and mixed-court fairness priorities.
-  const rankForMixed = (pool: Player[]): Player[] =>
-    shuffle(pool).sort((a, b) => {
-      const la = prevSitOutIds.has(a.id) ? 1 : 0;
-      const lb = prevSitOutIds.has(b.id) ? 1 : 0;
-      if (la !== lb) return lb - la;
-      const sa = get(history.sitOutCount, a.id);
-      const sb = get(history.sitOutCount, b.id);
-      if (sa !== sb) return sb - sa;          // more sit-outs first → gets to play
-      const ma = get(history.mixedCount, a.id);
-      const mb = get(history.mixedCount, b.id);
-      if (ma !== mb) return ma - mb;          // fewer mixed games first → gets mixed slot
-      return 0;
-    });
-
-  const rankedMales = rankForMixed(males);
-  const rankedFemales = rankForMixed(females);
-
-  const mixedMales = rankedMales.slice(0, mixedMaleNeed);
-  const mixedFemales = rankedFemales.slice(0, mixedFemaleNeed);
-  const leftoverMales = rankedMales.slice(mixedMaleNeed);
-  const leftoverFemales = rankedFemales.slice(mixedFemaleNeed);
-
-  const courts: CourtGame[] = [];
-  const seated = new Set<string>();
-
-  if (mixedCourts > 0) {
-    const mixedPlaying = [...mixedMales, ...mixedFemales];
-    const candidates = candidatePartnerMatchings(
-      mixedPlaying,
-      history,
-      prevPairIds,
-      true,
-    );
-    let bestCourts: CourtGame[] = [];
-    let bestCost: number[] | null = null;
-    for (const pairs of candidates) {
-      const { courts: c, earlyOpponentRepeats, opponentCost } = assignCourts(
-        pairs, mixedCourts, history, prevOppIds, players,
-      );
-      const candidateCost = [
-        matchingEarlyPartnerCost(pairs, history),
-        earlyOpponentRepeats,
-        matchingPartnerCost(pairs, history, prevPairIds),
-        opponentCost,
+    const mixedMatchings = mixedCourts
+      ? candidatePartnerMatchings(mixedPlayers, history, prevPairIds, true, matchAttempts)
+      : [[]];
+    const generalPlayers = remaining.slice(0, generalCourts * 4);
+    const generalMatchings = generalCourts
+      ? candidatePartnerMatchings(generalPlayers, history, prevPairIds, false, matchAttempts)
+      : [[]];
+    const earlyCoSitCost = earlySitOutGroupRepeatCost(sitting, history);
+    const backToBackSitOutCount = sitting.reduce((n, p) => n + Number(prevSitOutIds.has(p.id)), 0);
+    const earlySitCost = earlySitOutRepeatCost(sitting, history);
+    const sitFairness = sitOutFairnessCost(sitting, history, prevSitOutIds);
+    // When sit-out fairness is tied, bias the larger gender group to sit first.
+    const preferredGender = maleCount > femaleCount ? 'female' : 'male';
+    const genderPreferenceCost = sitting.reduce((n, p) => n + Number(p.gender === preferredGender), 0);
+    // Pair candidates by rank instead of taking their cartesian product; this
+    // keeps search work bounded as the number of possible sitter groups grows.
+    const matchingCount = Math.max(mixedMatchings.length, generalMatchings.length);
+    for (let i = 0; i < matchingCount; i++) {
+      const mixedPairs = mixedMatchings[i % mixedMatchings.length];
+      const generalPairs = generalMatchings[i % generalMatchings.length];
+      const mixedAssigned = assignCourts(mixedPairs, mixedCourts, history, prevOppIds, players);
+      const generalAssigned = assignCourts(generalPairs, generalCourts, history, prevOppIds, players);
+      const courts = [...mixedAssigned.courts, ...generalAssigned.courts.map((court, i) => ({ ...court, courtNumber: mixedCourts + i + 1 }))];
+      const allPairs = [...mixedPairs, ...generalPairs];
+      const cost = [
+        backToBackSitOutCount,
+        earlySitCost,
+        matchingEarlyPartnerCost(allPairs, history),
+        mixedAssigned.earlyOpponentRepeats + generalAssigned.earlyOpponentRepeats,
+        earlyCoSitCost,
+        sitFairness,
+        matchingPartnerCost(allPairs, history, prevPairIds),
+        mixedAssigned.opponentCost + generalAssigned.opponentCost,
+        sitOutGroupCost(sitting, history),
+        genderPreferenceCost,
+        -mixedCourts,
       ];
-      if (bestCost === null || compareCostTuple(candidateCost, bestCost) < 0) {
-        bestCost = candidateCost;
-        bestCourts = c;
-      }
-    }
-    for (const court of bestCourts) {
-      courts.push(court);
-      for (const p of [...court.team1, ...court.team2]) seated.add(p.id);
+      if (!best || compareCostTuple(cost, best.cost) < 0) best = { courts, sitting, cost };
     }
   }
-
-  const remainingCourts = numCourts - courts.length;
-  if (remainingCourts > 0) {
-    const leftovers = [...leftoverMales, ...leftoverFemales].filter(
-      p => !seated.has(p.id),
-    );
-    const usableCourts = Math.min(remainingCourts, Math.floor(leftovers.length / 4));
-    if (usableCourts > 0) {
-      const sitOutGroups = candidateSitOutGroups(
-        leftovers,
-        leftovers.length - usableCourts * 4,
-        history,
-        prevSitOutIds,
-      );
-      let bestCourts: CourtGame[] = [];
-      let bestCandidateCost: number[] | null = null;
-      const matchAttempts = Math.max(1, Math.floor(CANDIDATE_ATTEMPTS / sitOutGroups.length));
-      for (const sitting of sitOutGroups) {
-        const sittingIds = new Set(sitting.map(p => p.id));
-        const genderPlaying = leftovers.filter(p => !sittingIds.has(p.id));
-        const candidates = candidatePartnerMatchings(
-          genderPlaying,
-          history,
-          prevPairIds,
-          false,
-          matchAttempts,
-        );
-        const earlyCoSitCost = earlySitOutGroupRepeatCost(sitting, history);
-        const coSitCost = sitOutGroupCost(sitting, history);
-        const individualSitOutCost = sitOutFairnessCost(sitting, history, prevSitOutIds);
-        const earlySitOutCost = earlySitOutRepeatCost(sitting, history);
-        const backToBackSitOutCount = sitting.reduce(
-          (count, player) => count + Number(prevSitOutIds.has(player.id)),
-          0,
-        );
-        for (const pairs of candidates) {
-          const earlyCost = matchingEarlyPartnerCost(pairs, history);
-          const partnerCost = matchingPartnerCost(pairs, history, prevPairIds);
-          const { courts: c, earlyOpponentRepeats, opponentCost } = assignCourts(
-            pairs, usableCourts, history, prevOppIds, players,
-          );
-          const candidateCost = [
-            backToBackSitOutCount,
-            earlySitOutCost,
-            earlyCost,
-            earlyOpponentRepeats,
-            earlyCoSitCost,
-            individualSitOutCost,
-            partnerCost,
-            opponentCost,
-            coSitCost,
-          ];
-          if (bestCandidateCost === null || compareCostTuple(candidateCost, bestCandidateCost) < 0) {
-            bestCandidateCost = candidateCost;
-            bestCourts = c;
-          }
-        }
-      }
-      let n = courts.length + 1;
-      for (const court of bestCourts) {
-        courts.push({ ...court, courtNumber: n++ });
-        for (const p of [...court.team1, ...court.team2]) seated.add(p.id);
-      }
-    }
-  }
-
-  const sitting = players.filter(p => !seated.has(p.id));
-  return { courts, sittingOut: sitting };
+  return best
+    ? { courts: best.courts, sittingOut: best.sitting }
+    : { courts: [], sittingOut: players };
 }
 
 // ─── Generate one round ───────────────────────────────────────────────────────
@@ -1150,12 +1077,8 @@ export function validateSetup(
 }
 
 function hybridCanUseGenderCourt(players: Player[], numCourts: number): boolean {
-  const males = players.filter(p => p.gender === 'male').length;
-  const females = players.filter(p => p.gender === 'female').length;
-  const mixedCourts = Math.min(numCourts, Math.floor(males / 2), Math.floor(females / 2));
-  const remainingCourts = numCourts - mixedCourts;
-  const leftovers = players.length - mixedCourts * 4;
-  return remainingCourts > 0 && Math.floor(leftovers / 4) > 0;
+  return players.some(p => p.gender === 'male') && players.some(p => p.gender === 'female') &&
+    players.length >= numCourts * 4;
 }
 
 interface ScheduleQuality {

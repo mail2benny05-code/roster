@@ -392,6 +392,36 @@ describe('generateRoster – opponent fairness', () => {
 
 // ─── Mixed roster ─────────────────────────────────────────────────────────────
 
+describe('generateRoster – hybrid gender courts', () => {
+  it('uses mixed courts when possible and reallocates to a 3M/1F court when a woman sits (5M, 4F, 2 courts)', () => {
+    const players = makeMixedPlayers(5, 4);
+    const roster = generateRoster(players, 2, 9, 'gender', 'Test', false, 'hybrid');
+    expect(roster.rounds[0].sittingOut.map(p => p.gender)).toEqual(['male']);
+    expect(roster.rounds[0].courts).toHaveLength(2);
+
+    const femaleSitRound = roster.rounds.find(round => round.sittingOut.some(p => p.gender === 'female'));
+    expect(femaleSitRound).toBeDefined();
+    expect(femaleSitRound!.courts).toHaveLength(2);
+    const mixedCourts = femaleSitRound!.courts.filter(court =>
+      [court.team1, court.team2].every(team =>
+        team.some(p => p.gender === 'male') && team.some(p => p.gender === 'female'),
+      ),
+    );
+    const genderBasedCourts = femaleSitRound!.courts.filter(court =>
+      [court.team1, court.team2].some(team => team.every(p => p.gender === 'male')),
+    );
+    expect(mixedCourts).toHaveLength(1);
+    expect(genderBasedCourts).toHaveLength(1);
+    expect(genderBasedCourts[0].team1.some(p => p.gender === 'female') ||
+      genderBasedCourts[0].team2.some(p => p.gender === 'female')).toBe(true);
+    for (const round of roster.rounds) {
+      const playing = round.courts.flatMap(c => [...c.team1, ...c.team2]);
+      expect(new Set(playing.map(p => p.id)).size).toBe(8);
+      expect(round.sittingOut).toHaveLength(1);
+    }
+  });
+});
+
 describe('generateRoster – mixed (strict)', () => {
   it('every court has exactly 1 male and 1 female per team (strict mixed)', () => {
     const players = makeMixedPlayers(8, 8);
